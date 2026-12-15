@@ -215,6 +215,75 @@ function detectLanguage() {
 // インタースティシャル広告
 // ゲームオーバー後の再挑戦／タイトル遷移のうち3回に1回だけリクエスト
 // =========================================================
+// =========================================================
+// システム一時停止（onPause/onResume）の状態管理
+// 広告表示中はSDKがonPauseを送ってくるが、広告Promiseが解決しない
+// 環境（公式Test Suite等）ではonResumeが来ないままになる。そのため
+// 「広告中に受けたpause」と「それ以外のpause」を区別し、広告終了／
+// タイムアウト時には広告起因のpauseだけをゲーム側で解除する。
+// 広告開始前から一時停止していた場合や、広告中に追加のonPauseを
+// 受けた場合は勝手に再開しない。
+// =========================================================
+const PauseState = {
+  systemPaused: false,      // onPauseを受けて停止中か
+  pausedBeforeAd: false,    // 広告開始時点で既に停止していたか
+  adCausedPause: false,     // 広告中に受けた（広告起因とみなす）pauseか
+  extraPauseDuringAd: false // 広告中に追加で受けたonPauseがあるか
+};
+
+function pauseScenes() {
+  try { if (!phaserGame) return; } catch (_) { return; }
+  if (phaserGame.scene.isActive('FlipTitleScene')) phaserGame.scene.pause('FlipTitleScene');
+  if (phaserGame.scene.isActive('FlipGameScene')) phaserGame.scene.pause('FlipGameScene');
+}
+
+function resumeScenes() {
+  try { if (!phaserGame) return; } catch (_) { return; }
+  ['FlipTitleScene', 'FlipGameScene'].forEach((key) => {
+    if (phaserGame.scene.isPaused(key)) phaserGame.scene.resume(key);
+    const sc = phaserGame.scene.getScene(key);
+    if (sc) {
+      if (sc.input) sc.input.enabled = true;
+      if (sc.physics && sc.physics.world && sc.physics.world.paused) sc.physics.world.resume();
+    }
+  });
+}
+
+function handleSystemPause() {
+  if (AdsManager.adShowing) {
+    if (!PauseState.systemPaused && !PauseState.pausedBeforeAd && !PauseState.adCausedPause) {
+      PauseState.adCausedPause = true;
+    } else {
+      // 広告開始前からの停止、または広告中の追加onPauseは
+      // ユーザー／システム意図の停止とみなし、自動再開しない。
+      PauseState.extraPauseDuringAd = true;
+    }
+  }
+  PauseState.systemPaused = true;
+  sfx.setSystemPaused(true);
+  pauseScenes();
+  saveManager.persistIfNeeded().catch(() => {});
+}
+
+function handleSystemResume() {
+  PauseState.systemPaused = false;
+  PauseState.pausedBeforeAd = false;
+  PauseState.adCausedPause = false;
+  PauseState.extraPauseDuringAd = false;
+  sfx.setSystemPaused(false);
+  resumeScenes();
+}
+
+// 広告終了／タイムアウト時に、広告起因のpauseだけを解除する。
+// 後からonResumeが来ても、既に再開済みなら何も起きない。
+function clearAdCausedPause() {
+  if (!PauseState.adCausedPause || PauseState.pausedBeforeAd || PauseState.extraPauseDuringAd) return;
+  PauseState.adCausedPause = false;
+  PauseState.systemPaused = false;
+  sfx.setSystemPaused(false);
+  resumeScenes();
+}
+
 const AdsManager = {
   gameOverTransitions: 0,
   adShowing: false,
@@ -226,6 +295,9 @@ const AdsManager = {
     if (this.adShowing) return false;
     if (typeof window.ytgame === 'undefined' || !window.ytgame.ads || typeof window.ytgame.ads.requestInterstitialAd !== 'function') return false;
     this.adShowing = true;
+    PauseState.pausedBeforeAd = PauseState.systemPaused;
+    PauseState.adCausedPause = false;
+    PauseState.extraPauseDuringAd = false;
     const token = ++this.adToken;
     if (typeof onShow === 'function') onShow();
     try {
@@ -237,7 +309,12 @@ const AdsManager = {
       ]);
     } catch (_) {
     } finally {
-      if (this.adToken === token) this.adShowing = false;
+      if (this.adToken === token) {
+        this.adShowing = false;
+        // onResumeが来ない環境でも入力不能にならないよう、
+        // 広告起因のpauseはここで解除してから遷移する。
+        clearAdCausedPause();
+      }
     }
     return true;
   }
@@ -347,19 +424,10 @@ class FlipBootScene extends Phaser.Scene {
         });
       }
       if (typeof window.ytgame.system.onPause === 'function') {
-        window.ytgame.system.onPause(() => {
-          sfx.setSystemPaused(true);
-          if (this.scene.isActive('FlipTitleScene')) this.scene.pause('FlipTitleScene');
-          if (this.scene.isActive('FlipGameScene')) this.scene.pause('FlipGameScene');
-          saveManager.persistIfNeeded().catch(() => {});
-        });
+        window.ytgame.system.onPause(handleSystemPause);
       }
       if (typeof window.ytgame.system.onResume === 'function') {
-        window.ytgame.system.onResume(() => {
-          sfx.setSystemPaused(false);
-          if (this.scene.isPaused('FlipTitleScene')) this.scene.resume('FlipTitleScene');
-          if (this.scene.isPaused('FlipGameScene')) this.scene.resume('FlipGameScene');
-        });
+        window.ytgame.system.onResume(handleSystemResume);
       }
     }
 
@@ -833,4 +901,4 @@ const phaserGame = new Phaser.Game({
   scene: [FlipBootScene, FlipTitleScene, FlipGameScene]
 });
 
-window.__gravFlipDash = { saveManager, AdsManager, sfx, game: phaserGame, getLang: () => LANG };
+window.__gravFlipDash = { saveManager, AdsManager, PauseState, sfx, game: phaserGame, getLang: () => LANG };
