@@ -133,23 +133,28 @@ class SaveManager {
     if (!this.isPlayables) { this.dirty = false; return true; }
     if (!this.loadCompleted) return false;
     const payload = JSON.stringify({ version: 1, highScore: this.highScore });
+    let saved = true;
     if (window.ytgame.game && typeof window.ytgame.game.saveData === 'function') {
-      try { await window.ytgame.game.saveData(payload); } catch (_) { return false; }
+      try { await window.ytgame.game.saveData(payload); } catch (_) { saved = false; }
     }
     if (window.ytgame.engagement && typeof window.ytgame.engagement.sendScore === 'function') {
       try { await window.ytgame.engagement.sendScore({ value: Math.floor(this.highScore) }); } catch (_) {}
     }
     this.dirty = false;
-    return true;
+    return saved;
   }
 
   async recordScore(score) {
     const cleanScore = Math.max(0, Math.floor(Number(score) || 0));
-    if (cleanScore <= this.highScore) return { updated: false, highScore: this.highScore };
-    this.highScore = cleanScore;
+    const updated = cleanScore > this.highScore;
+    if (updated) this.highScore = cleanScore;
+    // ゲームオーバー時はベスト更新の有無にかかわらず保存とスコア送信を行う
+    // （スコア0でもTest SuiteのCloud save / sendScore項目を満たすため）。
+    // loadData完了後に呼ぶ順序は維持する。
+    if (this.isPlayables && !this.loadCompleted) await this.init();
     this.dirty = true;
     await this.persistIfNeeded();
-    return { updated: true, highScore: this.highScore };
+    return { updated, highScore: this.highScore };
   }
 }
 
@@ -213,18 +218,26 @@ function detectLanguage() {
 const AdsManager = {
   gameOverTransitions: 0,
   adShowing: false,
+  adTimeoutMs: 20000,
+  adToken: 0,
   async maybeShowBeforeTransition(onShow) {
     this.gameOverTransitions += 1;
     if (this.gameOverTransitions % 3 !== 0) return false;
     if (this.adShowing) return false;
     if (typeof window.ytgame === 'undefined' || !window.ytgame.ads || typeof window.ytgame.ads.requestInterstitialAd !== 'function') return false;
     this.adShowing = true;
+    const token = ++this.adToken;
     if (typeof onShow === 'function') onShow();
     try {
-      await window.ytgame.ads.requestInterstitialAd();
+      // ウォッチドッグ: 広告Promiseが解決しない環境（Test Suite等）でも
+      // 20秒で遷移を続行する。後から解決してもraceは確定済みで二重遷移しない。
+      await Promise.race([
+        Promise.resolve().then(() => window.ytgame.ads.requestInterstitialAd()),
+        new Promise((resolve) => setTimeout(resolve, this.adTimeoutMs))
+      ]);
     } catch (_) {
     } finally {
-      this.adShowing = false;
+      if (this.adToken === token) this.adShowing = false;
     }
     return true;
   }
@@ -421,6 +434,8 @@ class FlipGameScene extends Phaser.Scene {
     this.isEnded = false;
     this.isGameOver = false;
     this.afterimageTimer = 0;
+    this.trailPoints = [];
+    this.trailTimer = 0;
     this.movingSpikeItems = [];
   }
 
@@ -445,8 +460,14 @@ class FlipGameScene extends Phaser.Scene {
       this.rails.create(x, floorY, 'rail');
     }
 
+    // 飛行軌跡リボン（単一Graphicsに描画。点数は上限固定で増え続けない）
+    this.trailGraphics = this.add.graphics().setDepth(5);
+    this.trailPoints = [];
+    this.trailTimer = 0;
+
     this.player = this.physics.add.sprite(70, floorY - 26, 'runner');
     this.player.setCollideWorldBounds(true);
+    this.player.setDepth(10);
 
     this.goal = this.physics.add.staticSprite(W - 44, H / 2, 'goal');
 
@@ -684,8 +705,47 @@ class FlipGameScene extends Phaser.Scene {
     });
   }
 
+  // 空中（レールに触れていない）間だけ軌跡の点を記録し、フェードする
+  // リボンとして描く。点は最大28個・寿命420msで、オブジェクトは増えない。
+  updateTrail(time, delta) {
+    const MAX_POINTS = 28;
+    const LIFE_MS = 420;
+    const body = this.player.body;
+    const grounded = body && (body.blocked.down || body.blocked.up ||
+      body.touching.down || body.touching.up);
+    this.trailTimer += delta;
+    if (!grounded && !this.isEnded && this.trailTimer >= 16) {
+      this.trailTimer = 0;
+      const last = this.trailPoints[this.trailPoints.length - 1];
+      if (!last || Math.hypot(this.player.x - last.x, this.player.y - last.y) >= 4) {
+        this.trailPoints.push({ x: this.player.x, y: this.player.y, born: time });
+        if (this.trailPoints.length > MAX_POINTS) this.trailPoints.shift();
+      }
+    }
+    while (this.trailPoints.length && time - this.trailPoints[0].born > LIFE_MS) {
+      this.trailPoints.shift();
+    }
+    const g = this.trailGraphics;
+    g.clear();
+    const pts = this.trailPoints;
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const ageRatio = Math.max(0, 1 - (time - p1.born) / LIFE_MS);
+      const headRatio = i / (pts.length - 1 || 1);
+      const strength = ageRatio * (0.25 + 0.75 * headRatio);
+      if (strength <= 0.01) continue;
+      // 外側のグロー（シアン）と芯（白〜水色）の二重描き
+      g.lineStyle(3 + 13 * strength, 0x38bdf8, 0.30 * strength);
+      g.lineBetween(p0.x, p0.y, p1.x, p1.y);
+      g.lineStyle(1.5 + 5.5 * strength, 0xe0f2fe, 0.85 * strength);
+      g.lineBetween(p0.x, p0.y, p1.x, p1.y);
+    }
+  }
+
   update(time, delta) {
     this.updateMovingSpikes();
+    this.updateTrail(time, delta);
 
     if (this.isEnded) {
       this.player.setVelocityX(0);
@@ -701,7 +761,8 @@ class FlipGameScene extends Phaser.Scene {
       const ghost = this.add.image(this.player.x, this.player.y, 'runner')
         .setFlipY(this.gravSign < 0)
         .setAlpha(0.35)
-        .setTint(0x38bdf8);
+        .setTint(0x38bdf8)
+        .setDepth(6);
       this.tweens.add({
         targets: ghost,
         alpha: 0,
