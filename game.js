@@ -221,14 +221,14 @@ function detectLanguage() {
 // 環境（公式Test Suite等）ではonResumeが来ないままになる。そのため
 // 「広告中に受けたpause」と「それ以外のpause」を区別し、広告終了／
 // タイムアウト時には広告起因のpauseだけをゲーム側で解除する。
-// 広告開始前から一時停止していた場合や、広告中に追加のonPauseを
-// 受けた場合は勝手に再開しない。
+// 広告開始前から一時停止していた場合のみ勝手に再開しない。
+// SDKは広告中にonPauseを複数回送ることがあるため、広告開始前に
+// 停止していなければ、広告中のonPauseは何回届いても広告起因とみなす。
 // =========================================================
 const PauseState = {
   systemPaused: false,      // onPauseを受けて停止中か
   pausedBeforeAd: false,    // 広告開始時点で既に停止していたか
-  adCausedPause: false,     // 広告中に受けた（広告起因とみなす）pauseか
-  extraPauseDuringAd: false // 広告中に追加で受けたonPauseがあるか
+  adCausedPause: false      // 広告中に受けた（広告起因とみなす）pauseか
 };
 
 function pauseScenes() {
@@ -250,14 +250,10 @@ function resumeScenes() {
 }
 
 function handleSystemPause() {
-  if (AdsManager.adShowing) {
-    if (!PauseState.systemPaused && !PauseState.pausedBeforeAd && !PauseState.adCausedPause) {
-      PauseState.adCausedPause = true;
-    } else {
-      // 広告開始前からの停止、または広告中の追加onPauseは
-      // ユーザー／システム意図の停止とみなし、自動再開しない。
-      PauseState.extraPauseDuringAd = true;
-    }
+  if (AdsManager.adShowing && !PauseState.pausedBeforeAd) {
+    // 広告開始前に停止していなければ、広告中のonPauseは
+    // 何回届いても広告起因とみなす（SDKが複数回送るため）。
+    PauseState.adCausedPause = true;
   }
   PauseState.systemPaused = true;
   sfx.setSystemPaused(true);
@@ -269,7 +265,6 @@ function handleSystemResume() {
   PauseState.systemPaused = false;
   PauseState.pausedBeforeAd = false;
   PauseState.adCausedPause = false;
-  PauseState.extraPauseDuringAd = false;
   sfx.setSystemPaused(false);
   resumeScenes();
 }
@@ -277,7 +272,7 @@ function handleSystemResume() {
 // 広告終了／タイムアウト時に、広告起因のpauseだけを解除する。
 // 後からonResumeが来ても、既に再開済みなら何も起きない。
 function clearAdCausedPause() {
-  if (!PauseState.adCausedPause || PauseState.pausedBeforeAd || PauseState.extraPauseDuringAd) return;
+  if (!PauseState.adCausedPause || PauseState.pausedBeforeAd) return;
   PauseState.adCausedPause = false;
   PauseState.systemPaused = false;
   sfx.setSystemPaused(false);
@@ -297,8 +292,7 @@ const AdsManager = {
     this.adShowing = true;
     PauseState.pausedBeforeAd = PauseState.systemPaused;
     PauseState.adCausedPause = false;
-    PauseState.extraPauseDuringAd = false;
-    const token = ++this.adToken;
+      const token = ++this.adToken;
     if (typeof onShow === 'function') onShow();
     try {
       // ウォッチドッグ: 広告Promiseが解決しない環境（Test Suite等）でも
