@@ -217,18 +217,19 @@ function detectLanguage() {
 // =========================================================
 // =========================================================
 // システム一時停止（onPause/onResume）の状態管理
-// 広告表示中はSDKがonPauseを送ってくるが、広告Promiseが解決しない
-// 環境（公式Test Suite等）ではonResumeが来ないままになる。そのため
-// 「広告中に受けたpause」と「それ以外のpause」を区別し、広告終了／
-// タイムアウト時には広告起因のpauseだけをゲーム側で解除する。
-// 広告開始前から一時停止していた場合のみ勝手に再開しない。
-// SDKは広告中にonPauseを複数回送ることがあるため、広告開始前に
-// 停止していなければ、広告中のonPauseは何回届いても広告起因とみなす。
+// 広告はゲーム終了画面の遷移時にしか出ないため、広告表示中に
+// SDKからonPauseが届いても止める必要がない。公式Test Suiteでは
+// 広告Promiseが解決せずonResumeも来ないままになることがあり、
+// pause解除側の修正では入力不能が直らなかった。そのため広告中の
+// onPauseは記録だけして、シーン停止・入力無効化・pauseフラグ
+// 設定を一切行わない。広告表示中でない通常のonPauseだけ従来通り
+// 停止し、onResumeで再開する。
 // =========================================================
 const PauseState = {
   systemPaused: false,      // onPauseを受けて停止中か
   pausedBeforeAd: false,    // 広告開始時点で既に停止していたか
-  adCausedPause: false      // 広告中に受けた（広告起因とみなす）pauseか
+  adCausedPause: false,     // 互換用（現在は使わない）
+  pausesIgnoredDuringAd: 0  // 広告中に記録だけしたonPauseの回数
 };
 
 function pauseScenes() {
@@ -250,10 +251,11 @@ function resumeScenes() {
 }
 
 function handleSystemPause() {
-  if (AdsManager.adShowing && !PauseState.pausedBeforeAd) {
-    // 広告開始前に停止していなければ、広告中のonPauseは
-    // 何回届いても広告起因とみなす（SDKが複数回送るため）。
-    PauseState.adCausedPause = true;
+  if (AdsManager.adShowing) {
+    // 広告中は記録だけ。シーン停止・入力無効化・pauseフラグ設定は
+    // 一切行わない（広告は終了画面の遷移時だけなので止める必要がない）。
+    PauseState.pausesIgnoredDuringAd += 1;
+    return;
   }
   PauseState.systemPaused = true;
   sfx.setSystemPaused(true);
@@ -269,15 +271,17 @@ function handleSystemResume() {
   resumeScenes();
 }
 
-// 広告終了／タイムアウト時に、広告起因のpauseだけを解除する。
-// 後からonResumeが来ても、既に再開済みなら何も起きない。
-function clearAdCausedPause() {
-  if (!PauseState.adCausedPause || PauseState.pausedBeforeAd) return;
+// 広告終了／タイムアウト時と遷移後の念のための確認。
+// 広告開始前から停止していた場合のみ、その停止を維持する。
+// それ以外は入力有効・シーンactive・物理再開を保証する。
+function ensureInputAfterAd() {
+  if (PauseState.pausedBeforeAd) return;
   PauseState.adCausedPause = false;
   PauseState.systemPaused = false;
   sfx.setSystemPaused(false);
   resumeScenes();
 }
+const clearAdCausedPause = ensureInputAfterAd;
 
 const AdsManager = {
   gameOverTransitions: 0,
@@ -292,6 +296,7 @@ const AdsManager = {
     this.adShowing = true;
     PauseState.pausedBeforeAd = PauseState.systemPaused;
     PauseState.adCausedPause = false;
+    PauseState.pausesIgnoredDuringAd = 0;
       const token = ++this.adToken;
     if (typeof onShow === 'function') onShow();
     try {
@@ -305,9 +310,9 @@ const AdsManager = {
     } finally {
       if (this.adToken === token) {
         this.adShowing = false;
-        // onResumeが来ない環境でも入力不能にならないよう、
-        // 広告起因のpauseはここで解除してから遷移する。
-        clearAdCausedPause();
+        // 広告中のonPauseでは止めていないが、念のため入力有効・
+        // シーンactiveを確認してから遷移する。
+        ensureInputAfterAd();
       }
     }
     return true;
@@ -631,12 +636,14 @@ class FlipGameScene extends Phaser.Scene {
       this.transitioning = true;
       await AdsManager.maybeShowBeforeTransition(() => this.adOverlay.setVisible(true));
       this.scene.restart({ stage: this.stage, score: this.score });
+      setTimeout(ensureInputAfterAd, 50);
     };
     const doTitle = async () => {
       if (this.transitioning) return;
       this.transitioning = true;
       await AdsManager.maybeShowBeforeTransition(() => this.adOverlay.setVisible(true));
       this.scene.start('FlipTitleScene');
+      setTimeout(ensureInputAfterAd, 50);
     };
 
     retryBtn.on('pointerdown', (pointer, localX, localY, event) => {
